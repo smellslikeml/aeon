@@ -129,10 +129,9 @@ class TimeSeriesKernelKMeans(BaseClusterer):
     max_iter: int, default=300
         Maximum number of iterations of the k-means algorithm for a single
         run.
-    tol: float, default=1e-4
-        Relative tolerance with regards to Frobenius norm of the difference
-        in the cluster centers of two consecutive iterations to declare
-        convergence.
+    tol : float, default=1e-4
+        Absolute tolerance on the change in inertia between consecutive iterations,
+        passed to ``tslearn.clustering.KernelKMeans``.
     verbose: bool, default=False
         Verbosity mode.
     n_jobs : int or None, default=None
@@ -268,6 +267,16 @@ class TimeSeriesKernelKMeans(BaseClusterer):
 
         _X = X.swapaxes(1, 2)
         self._tslearn_kernel_k_means.fit(_X)
+        # Before tslearn 0.11, failed initialisations could leave invalid labels.
+        if (
+            self._tslearn_kernel_k_means.labels_ is None
+            or self._tslearn_kernel_k_means.n_iter_ == 0
+        ):
+            raise ValueError(
+                "No valid clustering was found. Try reducing n_clusters or "
+                "adjusting the kernel parameters."
+            )
+
         self.labels_ = self._tslearn_kernel_k_means.labels_
         self.inertia_ = self._tslearn_kernel_k_means.inertia_
         self.n_iter_ = self._tslearn_kernel_k_means.n_iter_
