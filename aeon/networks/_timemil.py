@@ -43,11 +43,9 @@ def _get_custom_layers():
 
         def call(self, x):
             left = self.pad_amount // 2
-            return tf.pad(
-                x,
-                [[0, 0], [left, self.pad_amount - left], [0, 0]],
-                mode="SYMMETRIC",
-            )
+            # the reference manual_pad pads with ZEROS (its replicate lines
+            # are commented out), split left/right
+            return tf.pad(x, [[0, 0], [left, self.pad_amount - left], [0, 0]])
 
         def compute_output_shape(self, input_shape):
             return (input_shape[0], input_shape[1] + self.pad_amount, input_shape[2])
@@ -55,6 +53,39 @@ def _get_custom_layers():
         def get_config(self):
             config = super().get_config()
             config.update({"pad_amount": self.pad_amount})
+            return config
+
+    class ReplicatePad(tf.keras.layers.Layer):
+        """Edge-replicate the time axis by fixed (left, right) amounts.
+
+        Reproduces torch's ``padding_mode='replicate'`` for 1D edge padding
+        (TF 'SYMMETRIC' mode). Used before 'valid' convolutions to emulate
+        torch 'same'-padded replicate convolutions inside functional graphs.
+
+        Input  : (B, T, C)
+        Output : (B, T + left + right, C)
+        """
+
+        def __init__(self, left, right, **kwargs):
+            super().__init__(**kwargs)
+            self.left = left
+            self.right = right
+
+        def call(self, x):
+            # true edge replication (torch 'replicate'): repeat the border
+            # values, NOT TF 'SYMMETRIC' (which mirrors the sequence and
+            # differs from replicate for pad widths > 1)
+            head = tf.repeat(x[:, :1, :], self.left, axis=1)
+            tail = tf.repeat(x[:, -1:, :], self.right, axis=1)
+            return tf.concat([head, x, tail], axis=1)
+
+        def compute_output_shape(self, input_shape):
+            width = self.left + self.right
+            return (input_shape[0], input_shape[1] + width, input_shape[2])
+
+        def get_config(self):
+            config = super().get_config()
+            config.update({"left": self.left, "right": self.right})
             return config
 
     class ClsToken(tf.keras.layers.Layer):
@@ -190,6 +221,9 @@ def _get_custom_layers():
         def call(self, x):
             tokens = x[:, 1:]  # (B, N - 1, m), CLS kept separate
             tokens_4d = tf.expand_dims(tokens, axis=2)  # (B, N - 1, 1, m)
+            # the reference wavelet conv is F.conv1d(padding='same'), which
+            # zero-pads (unlike the inception nn.Conv1d modules, which use
+            # padding_mode='replicate')
             response = 0.0
             for param in self._wavelet_params:
                 kernel = self._wavelet_kernel(param)  # (K, 1, m, 1)
@@ -290,19 +324,25 @@ def _get_custom_layers():
             super().build(input_shape)
 
         def _moore_penrose_iterative_pinv(self, attn2):
-            """Compute the iterative Moore-Penrose pseudo-inverse of attn2."""
+            """Compute the iterative Moore-Penrose pseudo-inverse of attn2.
+
+            The normalisation uses GLOBAL scalars (max row-sum x max col-sum
+            over the whole tensor), exactly like the torch reference — not
+            per-batch/head maxima, which converge differently through the
+            power iteration.
+            """
             eye = tf.eye(self.num_landmarks, dtype=attn2.dtype)
             abs_x = tf.abs(attn2)
-            denom = tf.reduce_max(
-                tf.reduce_sum(abs_x, axis=-2), axis=-1, keepdims=True
-            ) * tf.reduce_max(tf.reduce_sum(abs_x, axis=-1), axis=-1, keepdims=True)
-            z = tf.transpose(attn2, perm=(0, 1, 3, 2)) / denom[:, :, None]
+            col = tf.reduce_sum(abs_x, axis=-1)
+            row = tf.reduce_sum(abs_x, axis=-2)
+            denom = tf.reduce_max(col) * tf.reduce_max(row)
+            z = tf.transpose(attn2, perm=(0, 1, 3, 2)) / denom
             for _ in range(self.pinv_iterations):
                 xz = tf.matmul(attn2, z)
                 z = 0.25 * tf.matmul(
                     z,
                     13.0 * eye
-                    - tf.matmul(xz, 15.0 * eye - tf.matmul(xz, 7.0 * eye - z)),
+                    - tf.matmul(xz, 15.0 * eye - tf.matmul(xz, 7.0 * eye - xz)),
                 )
             return z
 
@@ -335,12 +375,14 @@ def _get_custom_layers():
             q_landmarks = tf.reduce_sum(q_grouped, axis=3) / tf.cast(l_groups, q.dtype)
             k_landmarks = tf.reduce_sum(k_grouped, axis=3) / tf.cast(l_groups, q.dtype)
 
-            # 4. three softmaxed similarity matrices
+            # 4. three softmaxed similarity matrices (reference: sim1 =
+            # q·k_landmarksᵀ, sim2 = q_landmarks·k_landmarksᵀ, sim3 =
+            # q_landmarks·kᵀ — sim3 uses the QUERIES' landmarks)
             attn1 = tf.nn.softmax(tf.matmul(q, k_landmarks, transpose_b=True), axis=-1)
             attn2 = tf.nn.softmax(
                 tf.matmul(q_landmarks, k_landmarks, transpose_b=True), axis=-1
             )
-            attn3 = tf.nn.softmax(tf.matmul(k_landmarks, k, transpose_b=True), axis=-1)
+            attn3 = tf.nn.softmax(tf.matmul(q_landmarks, k, transpose_b=True), axis=-1)
 
             # 5-6. Nystrom approximation: (attn1 @ inv(attn2)) @ (attn3 @ v)
             attn2_inv = self._moore_penrose_iterative_pinv(attn2)
@@ -399,6 +441,7 @@ def _get_custom_layers():
     register = register(package="aeon.networks._timemil")
     for layer_class in (
         PadToMinTime,
+        ReplicatePad,
         ClsToken,
         TakeClsToken,
         WarmupBlend,
@@ -409,6 +452,7 @@ def _get_custom_layers():
 
     _custom_layers = {
         "PadToMinTime": PadToMinTime,
+        "ReplicatePad": ReplicatePad,
         "ClsToken": ClsToken,
         "TakeClsToken": TakeClsToken,
         "WarmupBlend": WarmupBlend,
@@ -535,38 +579,55 @@ class TimeMILNetwork(BaseDeepLearningNetwork):
         if self.m_dim % 4 != 0:
             raise ValueError(f"m_dim ({self.m_dim}) must be divisible by 4")
 
+    @staticmethod
+    def _replicate_pad(x, kernel_size):
+        """Pad the time axis with edge-replicated values (torch 'replicate').
+
+        Split as torch 'same' does, so the following 'valid' conv reproduces
+        a torch 'same'-padded replicate convolution.
+        """
+        left = (kernel_size - 1) // 2
+        right = kernel_size - 1 - left
+        layers = _get_custom_layers()
+        return layers["ReplicatePad"](left=left, right=right)(x)
+
     def _inception_module(self, input_tensor, out_channels):
         """InceptionModule: bottleneck + [10, 20, 40] convs + pooled branch.
 
         Shapes: ``(B, T', c_in) -> (B, T', 4 * out_channels)``. The
         bottleneck is only applied when the input has more than one channel.
+        Convolutions use torch-faithful edge-replicated 'same' padding
+        (manual pad + 'valid' conv) and biases, matching the reference
+        implementation.
         """
         import tensorflow as tf
 
         if int(input_tensor.shape[-1]) > 1:
             input_inception = tf.keras.layers.Conv1D(
-                filters=32, kernel_size=1, padding="same", use_bias=False
+                filters=32, kernel_size=1, padding="same", use_bias=True
             )(input_tensor)
         else:
             input_inception = input_tensor
 
-        conv_list = [
-            tf.keras.layers.Conv1D(
-                filters=out_channels, kernel_size=k, padding="same", use_bias=False
-            )(input_inception)
-            for k in (10, 20, 40)
-        ]
+        conv_list = []
+        for k in (10, 20, 40):
+            padded = self._replicate_pad(input_inception, k)
+            conv_list.append(
+                tf.keras.layers.Conv1D(
+                    filters=out_channels, kernel_size=k, padding="valid", use_bias=True
+                )(padded)
+            )
         pooled = tf.keras.layers.MaxPool1D(pool_size=3, strides=1, padding="same")(
             input_tensor
         )
         conv_list.append(
             tf.keras.layers.Conv1D(
-                filters=out_channels, kernel_size=1, padding="same", use_bias=False
+                filters=out_channels, kernel_size=1, padding="same", use_bias=True
             )(pooled)
         )
 
         x = tf.keras.layers.Concatenate(axis=2)(conv_list)
-        x = tf.keras.layers.BatchNormalization()(x)
+        x = tf.keras.layers.BatchNormalization(epsilon=1e-5)(x)
         return tf.keras.layers.Activation("relu")(x)
 
     def _inception_block(self, input_tensor, out_channels):
@@ -581,9 +642,9 @@ class TimeMILNetwork(BaseDeepLearningNetwork):
             x = self._inception_module(x, out_channels)
 
         shortcut = tf.keras.layers.Conv1D(
-            filters=int(x.shape[-1]), kernel_size=1, padding="same", use_bias=False
+            filters=int(x.shape[-1]), kernel_size=1, padding="same", use_bias=True
         )(input_tensor)
-        shortcut = tf.keras.layers.BatchNormalization()(shortcut)
+        shortcut = tf.keras.layers.BatchNormalization(epsilon=1e-5)(shortcut)
         x = tf.keras.layers.Add()([x, shortcut])
         return tf.keras.layers.Activation("relu")(x)
 
@@ -591,7 +652,7 @@ class TimeMILNetwork(BaseDeepLearningNetwork):
         """TransLayer: ``x + NystromAttention(LayerNorm(x))``, shape preserved."""
         import tensorflow as tf
 
-        normed = tf.keras.layers.LayerNormalization()(x)
+        normed = tf.keras.layers.LayerNormalization(epsilon=1e-5)(x)
         layers = _get_custom_layers()
         attention = layers["NystromAttention"](
             dim=self.m_dim,
