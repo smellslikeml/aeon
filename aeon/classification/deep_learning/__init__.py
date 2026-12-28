@@ -12,6 +12,7 @@ __all__ = [
     "ResNetClassifier",
     "LITETimeClassifier",
     "IndividualLITEClassifier",
+    "TimeMILClassifier",
     "DisjointCNNClassifier",
 ]
 from aeon.classification.deep_learning._cnn import TimeCNNClassifier
@@ -29,4 +30,5 @@ from aeon.classification.deep_learning._lite_time import (
 )
 from aeon.classification.deep_learning._mlp import MLPClassifier
 from aeon.classification.deep_learning._resnet import ResNetClassifier
+from aeon.classification.deep_learning._timemil import TimeMILClassifier
 from aeon.classification.deep_learning.base import BaseDeepClassifier

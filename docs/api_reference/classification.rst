@@ -47,6 +47,7 @@ Deep learning
     LITETimeClassifier
     MLPClassifier
     ResNetClassifier
+    TimeMILClassifier
     DisjointCNNClassifier
 
 Dictionary-based

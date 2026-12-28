@@ -22,8 +22,10 @@ __all__ = [
     "DeepARNetwork",
     "TCNNetwork",
     "NBeatsNetwork",
+    "TimeMILNetwork",
 ]
 
+from aeon.networks._timemil import TimeMILNetwork
 from aeon.networks.auto_encoder._ae_abgru import AEAttentionBiGRUNetwork
 from aeon.networks.auto_encoder._ae_bgru import AEBiGRUNetwork
 from aeon.networks.auto_encoder._ae_dcnn import AEDCNNNetwork
